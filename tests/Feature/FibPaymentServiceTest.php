@@ -278,3 +278,64 @@ it('throws on an unexpected refund response', function () {
 
     app(FibPaymentServiceContract::class)->refund('4d6f7625-60f7-48e3-82e3-b4592a4eb993');
 })->throws(FibPaymentException::class);
+
+it('does not record a gateway failure as a declined refund', function (int $httpStatus) {
+    Http::fake([
+        '*/protected/v1/payments/*/refund' => Http::response(null, $httpStatus),
+    ]);
+
+    app(FibPaymentServiceContract::class)->refund('4d6f7625-60f7-48e3-82e3-b4592a4eb993');
+})->with([500, 401])->throws(FibPaymentException::class);
+
+it('keeps an accepted refund when a second attempt is declined', function () {
+    FibPayment::query()->create([
+        'account' => 'default',
+        'payment_id' => '4d6f7625-60f7-48e3-82e3-b4592a4eb993',
+        'amount' => 500,
+        'currency' => 'IQD',
+        'status' => PaymentStatus::Paid,
+    ]);
+
+    Http::fake([
+        '*/protected/v1/payments/*/refund' => Http::sequence()
+            ->push(null, 202)
+            ->push(['traceId' => 'trace-2', 'errors' => [['code' => 'ALREADY_REFUNDED']]], 400),
+    ]);
+
+    app(FibPaymentServiceContract::class)->refund('4d6f7625-60f7-48e3-82e3-b4592a4eb993');
+    app(FibPaymentServiceContract::class)->refund('4d6f7625-60f7-48e3-82e3-b4592a4eb993');
+
+    expect(FibRefund::query()->sole()->status)->toBe(RefundStatus::Success);
+});
+
+it('accepts a declining reason it does not know', function () {
+    Http::fake([
+        '*/protected/v1/payments/*/status' => Http::response([
+            'paymentId' => '4d6f7625-60f7-48e3-82e3-b4592a4eb993',
+            'status' => 'DECLINED',
+            'amount' => ['amount' => 500, 'currency' => 'IQD'],
+            'decliningReason' => 'SOMETHING_NEW',
+        ], 200),
+    ]);
+
+    $status = app(FibPaymentServiceContract::class)->status('4d6f7625-60f7-48e3-82e3-b4592a4eb993');
+
+    expect($status->status)->toBe(PaymentStatus::Declined)
+        ->and($status->decliningReason)->toBeNull();
+});
+
+it('retries status checks but never a payment creation', function () {
+    config()->set('fib.http.retry_times', 3);
+    config()->set('fib.http.retry_sleep_ms', 0);
+
+    Http::fake([
+        '*/protected/v1/payments' => Http::response(null, 500),
+        '*/protected/v1/payments/*/status' => Http::sequence()
+            ->push(null, 500)
+            ->push(['paymentId' => 'pay-1', 'status' => 'PAID', 'amount' => ['amount' => 500, 'currency' => 'IQD']]),
+    ]);
+
+    expect(fn () => app(FibPaymentServiceContract::class)->create(500.0))->toThrow(FibPaymentException::class)
+        ->and(Http::recorded(fn ($request) => str_ends_with($request->url(), '/payments')))->toHaveCount(1)
+        ->and(app(FibPaymentServiceContract::class)->status('pay-1')->status)->toBe(PaymentStatus::Paid);
+});

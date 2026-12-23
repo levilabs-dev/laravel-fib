@@ -51,7 +51,7 @@ final class FibPayoutService implements FibPayoutServiceContract
 
         $payload = array_filter([
             'amount' => [
-                'amount' => (int) round($amount),
+                'amount' => strtoupper($currency) === 'IQD' ? (int) round($amount) : round($amount, 2),
                 'currency' => $currency,
             ],
             'targetAccountIban' => $iban,
@@ -93,7 +93,7 @@ final class FibPayoutService implements FibPayoutServiceContract
     {
         $account ??= (string) config('fib.default');
 
-        $response = $this->client($account)->get('/protected/v1/payouts/'.rawurlencode($payoutId));
+        $response = $this->client($account, idempotent: true)->get('/protected/v1/payouts/'.rawurlencode($payoutId));
 
         if ($response->failed()) {
             throw FibPayoutException::requestFailed('get payout details', $response->status(), $response->body());
@@ -106,7 +106,11 @@ final class FibPayoutService implements FibPayoutServiceContract
         return $status;
     }
 
-    private function client(string $account): PendingRequest
+    /**
+     * Retries are limited to idempotent GETs so a timeout cannot move money
+     * twice.
+     */
+    private function client(string $account, bool $idempotent = false): PendingRequest
     {
         $baseUrl = config("fib.accounts.{$account}.base_url");
 
@@ -114,14 +118,20 @@ final class FibPayoutService implements FibPayoutServiceContract
             throw FibAccountException::unknownAccount($account);
         }
 
-        return Http::baseUrl((string) $baseUrl)
+        $request = Http::baseUrl((string) $baseUrl)
             ->withToken($this->auth->token($account))
             ->timeout((int) config('fib.http.timeout', 15))
-            ->retry(
-                (int) config('fib.http.retry_times', 1),
-                (int) config('fib.http.retry_sleep_ms', 200),
-            )
             ->acceptJson()
             ->asJson();
+
+        if ($idempotent) {
+            $request = $request->retry(
+                (int) config('fib.http.retry_times', 1),
+                (int) config('fib.http.retry_sleep_ms', 200),
+                throw: false,
+            );
+        }
+
+        return $request;
     }
 }

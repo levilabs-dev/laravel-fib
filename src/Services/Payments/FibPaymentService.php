@@ -80,7 +80,7 @@ final class FibPaymentService implements FibPaymentServiceContract
     {
         $account ??= (string) config('fib.default');
 
-        $response = $this->client($account)->get('/protected/v1/payments/'.rawurlencode($paymentId).'/status');
+        $response = $this->client($account, idempotent: true)->get('/protected/v1/payments/'.rawurlencode($paymentId).'/status');
 
         if ($response->failed()) {
             throw FibPaymentException::requestFailed('check payment status', $response->status(), $response->body());
@@ -114,7 +114,8 @@ final class FibPaymentService implements FibPaymentServiceContract
 
         $refund = match (true) {
             $response->status() === 202 => RefundData::accepted($paymentId),
-            $response->failed() => RefundData::declined($paymentId, $response->json() ?? []),
+            // Auth, timeout and rate-limit errors say nothing about the refund itself.
+            $response->clientError() && ! in_array($response->status(), [401, 408, 429], true) => RefundData::declined($paymentId, $response->json() ?? []),
             default => throw FibPaymentException::requestFailed('refund payment', $response->status(), $response->body()),
         };
 
@@ -183,7 +184,11 @@ final class FibPaymentService implements FibPaymentServiceContract
         return number_format($amount, 2, '.', '');
     }
 
-    private function client(string $account): PendingRequest
+    /**
+     * Retries are limited to idempotent GETs so a timeout cannot move money
+     * twice.
+     */
+    private function client(string $account, bool $idempotent = false): PendingRequest
     {
         $baseUrl = config("fib.accounts.{$account}.base_url");
 
@@ -191,14 +196,20 @@ final class FibPaymentService implements FibPaymentServiceContract
             throw FibAccountException::unknownAccount($account);
         }
 
-        return Http::baseUrl((string) $baseUrl)
+        $request = Http::baseUrl((string) $baseUrl)
             ->withToken($this->auth->token($account))
             ->timeout((int) config('fib.http.timeout', 15))
-            ->retry(
-                (int) config('fib.http.retry_times', 1),
-                (int) config('fib.http.retry_sleep_ms', 200),
-            )
             ->acceptJson()
             ->asJson();
+
+        if ($idempotent) {
+            $request = $request->retry(
+                (int) config('fib.http.retry_times', 1),
+                (int) config('fib.http.retry_sleep_ms', 200),
+                throw: false,
+            );
+        }
+
+        return $request;
     }
 }

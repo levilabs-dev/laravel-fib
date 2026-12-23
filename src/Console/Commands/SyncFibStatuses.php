@@ -8,6 +8,7 @@ use Illuminate\Console\Command;
 use LeviLabs\LaravelFib\Contracts\Payments\FibPaymentServiceContract;
 use LeviLabs\LaravelFib\Contracts\Payouts\FibPayoutServiceContract;
 use LeviLabs\LaravelFib\Enums\Payments\PaymentStatus;
+use LeviLabs\LaravelFib\Enums\Payments\RefundStatus;
 use LeviLabs\LaravelFib\Enums\Payouts\PayoutStatus;
 use LeviLabs\LaravelFib\Models\FibPayment;
 use LeviLabs\LaravelFib\Models\FibPayout;
@@ -43,12 +44,23 @@ class SyncFibStatuses extends Command
     private function syncPayments(FibPaymentServiceContract $payments, int $limit): int
     {
         $pending = FibPayment::query()
-            ->where('status', PaymentStatus::Unpaid)
-            ->where(fn ($query) => $query->whereNull('valid_until')->orWhere('valid_until', '>=', now()))
+            ->where(fn ($query) => $query
+                // One day of grace: a payment made just before it expired can
+                // still have a missed callback.
+                ->where(fn ($unpaid) => $unpaid
+                    ->where('status', PaymentStatus::Unpaid)
+                    ->where(fn ($window) => $window->whereNull('valid_until')->orWhere('valid_until', '>=', now()->subDay())))
+                ->orWhere('status', PaymentStatus::RefundRequested)
+                ->orWhere(fn ($paid) => $paid
+                    ->where('status', PaymentStatus::Paid)
+                    ->whereHas('refund', fn ($refund) => $refund->where('status', RefundStatus::Success))))
+            ->oldest('updated_at')
             ->limit($limit)
             ->get();
 
         foreach ($pending as $payment) {
+            $payment->touch();
+
             try {
                 $payments->status($payment->payment_id, $payment->account);
             } catch (Throwable $e) {
@@ -63,10 +75,13 @@ class SyncFibStatuses extends Command
     {
         $pending = FibPayout::query()
             ->where('status', PayoutStatus::Created)
+            ->oldest('updated_at')
             ->limit($limit)
             ->get();
 
         foreach ($pending as $payout) {
+            $payout->touch();
+
             try {
                 $payouts->details($payout->payout_id, $payout->account);
             } catch (Throwable $e) {

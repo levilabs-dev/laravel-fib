@@ -19,6 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Config comments for stage base URL hosts and status polling defaults.
 - Package namespace and Composer name moved to **Levi Labs** (`levilabs/laravel-fib`, `LeviLabs\LaravelFib`). The former `nizaamomer/laravel-fib` package should be abandoned on Packagist with replacement `levilabs/laravel-fib`.
 
+### Fixed
+
+- Payments, cancellations, refunds, and payouts are never sent twice. Only read-only requests are retried, and a failed retry throws the package exception instead of Laravel's `RequestException`.
+- The sync command checks the least recently checked rows first, so rows that never resolve no longer block newer ones.
+- `fib:sync-statuses` keeps checking an unpaid payment for one day after it expires, and follows accepted refunds until FIB reports `REFUNDED`.
+- `refund()` throws on server, auth, timeout, and rate-limit errors instead of recording a declined refund.
+- A declined second refund attempt no longer overwrites an accepted one.
+- USD and EUR payouts keep their decimals (10.50 was sent as 11). IQD payouts are still whole numbers.
+- An unknown `decliningReason` no longer breaks the status check.
+
 ## [1.0.2] - 2026-07-02
 
 ### Fixed

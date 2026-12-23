@@ -6,6 +6,7 @@ use Illuminate\Support\Facades\Http;
 use LeviLabs\LaravelFib\Contracts\Payouts\FibPayoutServiceContract;
 use LeviLabs\LaravelFib\Data\Payouts\PayoutData;
 use LeviLabs\LaravelFib\Enums\Payouts\PayoutStatus;
+use LeviLabs\LaravelFib\Exceptions\FibPayoutException;
 use LeviLabs\LaravelFib\Models\FibPayout;
 
 beforeEach(function () {
@@ -78,4 +79,28 @@ it('gets payout details and persists status updates', function () {
 
     expect(FibPayout::query()->where('payout_id', $status->payoutId)->value('status'))
         ->toBe(PayoutStatus::Authorized);
+});
+
+it('sends the exact payout amount for each currency', function (float $amount, string $currency, int|float $sent) {
+    Http::fake([
+        '*/protected/v1/payouts' => Http::response(['payoutId' => 'payout-1'], 200),
+    ]);
+
+    app(FibPayoutServiceContract::class)->create($amount, 'IQ23FIQB004073628710001', currency: $currency);
+
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/payouts') && $request['amount']['amount'] === $sent);
+})->with([
+    [1000.0, 'IQD', 1000],
+    [10.5, 'USD', 10.5],
+]);
+
+it('never retries a payout', function () {
+    config()->set('fib.http.retry_times', 3);
+    config()->set('fib.http.retry_sleep_ms', 0);
+
+    Http::fake(['*/protected/v1/payouts' => Http::response(null, 500)]);
+
+    expect(fn () => app(FibPayoutServiceContract::class)->create(1000, 'IQ23FIQB004073628710001'))
+        ->toThrow(FibPayoutException::class)
+        ->and(Http::recorded(fn ($request) => str_ends_with($request->url(), '/payouts')))->toHaveCount(1);
 });

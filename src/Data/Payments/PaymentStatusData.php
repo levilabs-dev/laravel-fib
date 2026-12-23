@@ -36,7 +36,7 @@ final readonly class PaymentStatusData
             paidAt: isset($data['paidAt']) ? CarbonImmutable::parse($data['paidAt']) : null,
             amount: isset($data['amount']['amount']) ? (float) $data['amount']['amount'] : null,
             currency: $data['amount']['currency'] ?? null,
-            decliningReason: isset($data['decliningReason']) ? DecliningReason::from($data['decliningReason']) : null,
+            decliningReason: isset($data['decliningReason']) ? DecliningReason::tryFrom($data['decliningReason']) : null,
             declinedAt: isset($data['declinedAt']) ? CarbonImmutable::parse($data['declinedAt']) : null,
             paidByName: $data['paidBy']['name'] ?? null,
             paidByIban: $data['paidBy']['iban'] ?? null,

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
 use LeviLabs\LaravelFib\Enums\Payments\PaymentStatus;
+use LeviLabs\LaravelFib\Enums\Payments\RefundStatus;
 use LeviLabs\LaravelFib\Enums\Payouts\PayoutStatus;
 use LeviLabs\LaravelFib\Models\FibPayment;
 use LeviLabs\LaravelFib\Models\FibPayout;
@@ -59,4 +60,92 @@ it('re-checks pending payments and payouts', function () {
 
     expect(FibPayout::query()->where('payout_id', '40a03031-691e-4fc3-a689-1e8447b5d591')->value('status'))
         ->toBe(PayoutStatus::Authorized);
+});
+
+/**
+ * @param  array<string, mixed>  $attributes
+ */
+function fibPaymentRow(string $paymentId, array $attributes = []): FibPayment
+{
+    return FibPayment::query()->create([
+        'account' => 'default',
+        'payment_id' => $paymentId,
+        'amount' => 500,
+        'currency' => 'IQD',
+        'status' => PaymentStatus::Unpaid,
+        ...$attributes,
+    ]);
+}
+
+/**
+ * @param  array<string, string>  $statuses  payment id => FIB status
+ */
+function fakeFibStatuses(array $statuses): void
+{
+    $fakes = ['*/openid-connect/token' => Http::response(['access_token' => 'fake-token', 'expires_in' => 60])];
+
+    foreach ($statuses as $paymentId => $status) {
+        $fakes["*/payments/{$paymentId}/status"] = Http::response([
+            'paymentId' => $paymentId,
+            'status' => $status,
+            'amount' => ['amount' => 500, 'currency' => 'IQD'],
+        ]);
+    }
+
+    Http::fake([...$fakes, '*' => Http::response(['errors' => []], 404)]);
+}
+
+it('reaches every pending payment and payout even when the first one keeps failing', function () {
+    fibPaymentRow('stuck');
+    fibPaymentRow('paid');
+
+    foreach (['payout-stuck', 'payout-done'] as $payoutId) {
+        FibPayout::query()->create([
+            'account' => 'default',
+            'payout_id' => $payoutId,
+            'target_account_iban' => 'IQ23FIQB004073628710001',
+            'amount' => 1000,
+            'currency' => 'IQD',
+            'status' => PayoutStatus::Created,
+        ]);
+    }
+
+    Http::fake(['*/payouts/payout-done' => Http::response([
+        'payoutId' => 'payout-done',
+        'status' => 'AUTHORIZED',
+        'targetAccountIban' => 'IQ23FIQB004073628710001',
+        'amount' => ['amount' => 1000, 'currency' => 'IQD'],
+    ])]);
+    fakeFibStatuses(['paid' => 'PAID']);
+
+    $this->travel(1)->minutes();
+    $this->artisan('fib:sync-statuses', ['--limit' => 1])->assertExitCode(0);
+    $this->travel(1)->minutes();
+    $this->artisan('fib:sync-statuses', ['--limit' => 1])->assertExitCode(0);
+
+    expect(FibPayment::query()->where('payment_id', 'paid')->value('status'))->toBe(PaymentStatus::Paid)
+        ->and(FibPayout::query()->where('payout_id', 'payout-done')->value('status'))->toBe(PayoutStatus::Authorized);
+});
+
+it('still checks a payment that expired recently', function () {
+    fibPaymentRow('late', ['valid_until' => now()->subHour()]);
+    fibPaymentRow('old', ['valid_until' => now()->subDays(2)]);
+    fakeFibStatuses(['late' => 'PAID', 'old' => 'PAID']);
+
+    $this->artisan('fib:sync-statuses')->assertExitCode(0);
+
+    expect(FibPayment::query()->pluck('status', 'payment_id')->all())
+        ->toBe(['late' => PaymentStatus::Paid, 'old' => PaymentStatus::Unpaid]);
+});
+
+it('follows an accepted refund to its final state', function () {
+    $payment = fibPaymentRow('refunded', ['status' => PaymentStatus::Paid]);
+    $payment->refund()->create(['status' => RefundStatus::Success]);
+    fibPaymentRow('kept', ['status' => PaymentStatus::Paid]);
+    fakeFibStatuses(['refunded' => 'REFUNDED', 'kept' => 'DECLINED']);
+
+    $this->artisan('fib:sync-statuses')->assertExitCode(0);
+
+    expect(FibPayment::query()->pluck('status', 'payment_id')->all())
+        ->toBe(['refunded' => PaymentStatus::Refunded, 'kept' => PaymentStatus::Paid]);
 });

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LeviLabs\LaravelFib\Listeners;
 
+use LeviLabs\LaravelFib\Enums\Payments\RefundStatus;
 use LeviLabs\LaravelFib\Events\Payments\PaymentCreated;
 use LeviLabs\LaravelFib\Events\Payments\PaymentRefundRequested;
 use LeviLabs\LaravelFib\Events\Payments\PaymentStatusUpdated;
@@ -58,13 +59,17 @@ final class PersistPaymentListener
             return;
         }
 
-        FibRefund::query()->updateOrCreate(
-            ['payment_id' => $payment->id],
-            [
-                'fib_trace_id' => $refund->traceId,
-                'status' => $refund->status,
-                'error_codes' => $refund->errorCodes,
-            ],
-        );
+        $stored = FibRefund::query()->firstOrNew(['payment_id' => $payment->id]);
+
+        // A declined second attempt must not hide a refund FIB already accepted.
+        if ($stored->exists && $stored->status === RefundStatus::Success && ! $refund->isSuccessful()) {
+            return;
+        }
+
+        $stored->fill([
+            'fib_trace_id' => $refund->traceId,
+            'status' => $refund->status,
+            'error_codes' => $refund->errorCodes,
+        ])->save();
     }
 }
