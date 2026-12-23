@@ -1,3 +1,5 @@
+<img src="art/banner.webp" alt="Laravel FIB package by Levi Labs" width="100%">
+
 # Laravel FIB Payment & Payout SDK
 
 <p>
